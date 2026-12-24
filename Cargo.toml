@@ -13,7 +13,9 @@ exclude = ["HomebrewFormula"]
 
 [dependencies]
 clap = { version = "4.5.13", features = ["derive"] }
-crossterm = "0.28.1"
+# use-dev-tty: read keys from /dev/tty when a diff is piped in. The default event
+# source cannot do that on macOS.
+crossterm = { version = "0.28.1", features = ["use-dev-tty"] }
 dirs = "6.0.0"
 ratatui = { version = "0.30.0", features = ["all-widgets"] }
 regex = "1.10.6"
@@ -22,6 +24,9 @@ syntect = { version = "5.3.0", default-features = false, features = ["default-th
 two-face = { version = "0.5.1", default-features = false, features = ["syntect-default-fancy"] }
 toml = "1.0.6"
 unicode-width = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.3.18"
 
 [profile.release]
 codegen-units = 1

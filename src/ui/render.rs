@@ -765,7 +765,11 @@ fn render_help_modal(f: &mut Frame, app: &App, area: Rect) {
             row("l / \u{2192}", "Focus diff / scroll right"),
             row("u", "Toggle unified / side-by-side"),
             row("t", "Toggle dark / light theme"),
-            row("r", "Enter rebase mode"),
+        ]);
+        if app.can_rebase {
+            lines.push(row("r", "Enter rebase mode"));
+        }
+        lines.extend(vec![
             sep(inner_width),
             empty(),
             section("General"),
@@ -848,7 +852,10 @@ fn render_help(f: &mut Frame, app: &App, area: Rect) {
     };
 
     let mut spans: Vec<Span> = vec![Span::styled(" ", Style::default())];
-    for (i, (key, desc)) in pairs.iter().enumerate() {
+    let pairs = pairs
+        .iter()
+        .filter(|(key, _)| app.can_rebase || *key != "r");
+    for (i, (key, desc)) in pairs.enumerate() {
         if i > 0 {
             spans.push(Span::styled("  ", Style::default().fg(t.border_dim)));
         }

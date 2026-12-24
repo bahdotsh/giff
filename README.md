@@ -20,6 +20,7 @@
 - **Syntax highlighting** — language-aware coloring for 130+ languages via syntect
 - **Dark & light themes** — built-in themes with full customization through config
 - **Interactive rebase** — accept or reject individual changes, then commit
+- **Works with git** — use it as git's pager or difftool
 - **Rebase detection** — notifies you when your branch is behind or has diverged
 - **Vim-style navigation** — keyboard-first with mouse scroll support
 - **Help overlay** — press `?` anywhere to see all keybindings in context
@@ -63,7 +64,38 @@ giff main                   # diff ref against working tree
 giff --theme light          # override theme
 giff -d "--stat"            # pass custom git diff args
 giff --auto-rebase          # auto-rebase if behind upstream
+giff old.txt new.txt        # compare two files or directories
+git diff | giff             # show a diff piped in
+giff --stdin < my.patch     # show a diff from a file
 ```
+
+## Git integration
+
+### As pager
+
+```bash
+git config --global pager.diff giff
+git config --global pager.show giff   # optional
+```
+
+`git diff` then opens in giff. Run `git --no-pager diff` to skip it once.
+
+`core.pager = giff` works as well, but applies to every git command. Output that giff cannot show in full, such as `git log`, `git diff --word-diff` or a merge conflict, opens in `less` as usual. For `git show`, giff shows the changes without the commit message.
+
+### As difftool
+
+```ini
+[diff]
+  tool = giff
+[difftool]
+  prompt = false
+[difftool "giff"]
+  cmd = giff \"$LOCAL\" \"$REMOTE\"
+```
+
+`git difftool` opens the changed files one after another. To see them all at once, use `git difftool --dir-diff --no-symlinks`. Without `--no-symlinks`, git may pass links to your files, which show up as fully replaced.
+
+Rebase mode is not available for piped diffs and compared files.
 
 ## Keybindings
 

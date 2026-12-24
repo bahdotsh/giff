@@ -2,6 +2,7 @@ use crate::diff;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, MouseEventKind};
 use ratatui::{prelude::*, Terminal};
 use std::io;
+use std::time::Duration;
 
 use super::rebase::prepare_rebase_changes;
 use super::render::ui;
@@ -9,6 +10,11 @@ use super::types::*;
 
 /// Columns moved per horizontal scroll step in the diff view.
 const H_SCROLL_STEP: usize = 4;
+
+/// How long to look for more queued events before redrawing. Must not be zero:
+/// with use-dev-tty, crossterm then reports no events even if there are some
+/// (crossterm-rs/crossterm#839).
+const DRAIN_TIMEOUT: Duration = Duration::from_millis(1);
 
 fn commit_rebase_changes(app: &mut App) {
     let mut any_applied = false;
@@ -111,7 +117,7 @@ where
         // redrawing.  This batches rapid scroll inputs so the UI stays snappy.
         let first = event::read()?;
         let mut events = vec![first];
-        while event::poll(std::time::Duration::ZERO)? {
+        while event::poll(DRAIN_TIMEOUT)? {
             events.push(event::read()?);
         }
 
@@ -181,8 +187,15 @@ where
                         }
                         KeyCode::Char('r') => {
                             if let AppMode::Diff = app.app_mode {
-                                app.app_mode = AppMode::Rebase;
-                                prepare_rebase_changes(&mut app);
+                                if app.can_rebase {
+                                    app.app_mode = AppMode::Rebase;
+                                    prepare_rebase_changes(&mut app);
+                                } else {
+                                    app.status_message = Some(
+                                        "Rebase mode only works on diffs giff takes from the repository."
+                                            .to_string(),
+                                    );
+                                }
                             }
                         }
                         KeyCode::Char('a') => {
@@ -546,6 +559,7 @@ mod tests {
             focused_pane: Pane::FileList,
             view_mode: ViewMode::SideBySide,
             app_mode: AppMode::Rebase,
+            can_rebase: true,
             rebase_changes,
             current_change_idx: 0,
             rebase_notification: None,
