@@ -2,53 +2,51 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
 };
+use std::str::FromStr;
 use std::sync::LazyLock;
 use syntect::easy::HighlightLines;
-use syntect::highlighting::{self, ThemeSet};
+use syntect::highlighting::{self, ScopeSelectors, ThemeSet};
 use syntect::parsing::SyntaxSet;
 
 use super::theme::Theme;
 
 pub static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
-pub static THEME_SET: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
+pub static THEME_SET: LazyLock<ThemeSet> = LazyLock::new(load_themes);
+
+/// Load the bundled themes without their Markdown list color.
+///
+/// The base16 themes paint the whole text of a list red, which in a diff reads
+/// as a removed line.
+fn load_themes() -> ThemeSet {
+    let mut set = ThemeSet::load_defaults();
+    if let Ok(list) = ScopeSelectors::from_str("markup.list") {
+        for theme in set.themes.values_mut() {
+            theme.scopes.retain(|item| item.scope != list);
+        }
+    }
+    set
+}
 
 fn to_ratatui_color(c: highlighting::Color) -> Color {
     Color::Rgb(c.r, c.g, c.b)
 }
 
-pub fn highlight_code(code: &str, highlighter: &mut HighlightLines) -> Vec<Span<'static>> {
-    match highlighter.highlight_line(code, &SYNTAX_SET) {
+/// Highlight one line of code, applying the syntax colors on top of `base`.
+fn highlight_code(code: &str, highlighter: &mut HighlightLines, base: Style) -> Vec<Span<'static>> {
+    // SYNTAX_SET expects lines to end in a newline. Without it, rules that
+    // match the end of the line never fire and, for example, a line comment
+    // carries over into the lines below it.
+    let line = format!("{code}\n");
+    match highlighter.highlight_line(&line, &SYNTAX_SET) {
         Ok(ranges) => ranges
             .into_iter()
+            .map(|(style, text)| (style, text.trim_end_matches('\n')))
+            .filter(|(_, text)| !text.is_empty())
             .map(|(style, text)| {
-                Span::styled(
-                    text.to_owned(),
-                    Style::default().fg(to_ratatui_color(style.foreground)),
-                )
+                Span::styled(text.to_owned(), base.fg(to_ratatui_color(style.foreground)))
             })
             .collect(),
-        Err(_) => vec![Span::raw(code.to_owned())],
-    }
-}
-
-fn highlight_code_with_bg(
-    code: &str,
-    highlighter: &mut HighlightLines,
-    bg: Color,
-) -> Vec<Span<'static>> {
-    match highlighter.highlight_line(code, &SYNTAX_SET) {
-        Ok(ranges) => ranges
-            .into_iter()
-            .map(|(style, text)| {
-                Span::styled(
-                    text.to_owned(),
-                    Style::default()
-                        .fg(to_ratatui_color(style.foreground))
-                        .bg(bg),
-                )
-            })
-            .collect(),
-        Err(_) => vec![Span::styled(code.to_owned(), Style::default().bg(bg))],
+        Err(_) => vec![Span::styled(code.to_owned(), base)],
     }
 }
 
@@ -117,7 +115,11 @@ pub fn highlight_line_changes(
                             .add_modifier(Modifier::BOLD),
                     ),
                 ];
-                spans.extend(highlight_code_with_bg(rest, &mut highlighter, bg_removed));
+                spans.extend(highlight_code(
+                    rest,
+                    &mut highlighter,
+                    Style::default().bg(bg_removed),
+                ));
                 Line::from(spans)
             } else if let Some(rest) = line.strip_prefix('+') {
                 let mut spans = vec![
@@ -133,7 +135,11 @@ pub fn highlight_line_changes(
                             .add_modifier(Modifier::BOLD),
                     ),
                 ];
-                spans.extend(highlight_code_with_bg(rest, &mut highlighter, bg_added));
+                spans.extend(highlight_code(
+                    rest,
+                    &mut highlighter,
+                    Style::default().bg(bg_added),
+                ));
                 Line::from(spans)
             } else {
                 // Context lines in git diff format have a leading space;
@@ -145,7 +151,7 @@ pub fn highlight_line_changes(
                     Span::styled(format!("{:4} ", line_num), Style::default().fg(fg_line_num)),
                     Span::styled("  ", Style::default()),
                 ];
-                spans.extend(highlight_code(content, &mut highlighter));
+                spans.extend(highlight_code(content, &mut highlighter, Style::default()));
                 Line::from(spans)
             }
         })
