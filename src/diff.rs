@@ -2,7 +2,7 @@ use regex::Regex;
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
 static DIFF_FILE_RE: LazyLock<Regex> =
@@ -26,21 +26,16 @@ pub fn get_changes_with_args(args: &str) -> Result<(FileChanges, String, String)
     Ok((parse_diff_output(&diff_output)?, left_label, right_label))
 }
 
-// Compare uncommitted changes (git diff)
+// Compare uncommitted changes, staged and unstaged (git diff HEAD)
 pub fn get_uncommitted_changes() -> Result<(FileChanges, String, String), Box<dyn Error>> {
-    let diff_output = get_diff_output_with_args(&[])?;
-    Ok((
-        parse_diff_output(&diff_output)?,
-        "HEAD".to_string(),
-        "Working Tree".to_string(),
-    ))
+    get_changes_to_ref("HEAD")
 }
 
 // Compare a specific reference to working tree (git diff <ref>)
 pub fn get_changes_to_ref(
     reference: &str,
 ) -> Result<(FileChanges, String, String), Box<dyn Error>> {
-    let diff_output = get_diff_output_with_args(&[reference])?;
+    let diff_output = diff_ref_to_working_tree(Path::new("."), reference)?;
     Ok((
         parse_diff_output(&diff_output)?,
         reference.to_string(),
@@ -74,11 +69,75 @@ pub fn get_upstream_branch() -> Result<Option<String>, Box<dyn Error>> {
     }
 }
 
-fn get_diff_output_with_args(args: &[&str]) -> Result<String, Box<dyn Error>> {
-    let mut cmd_args = vec!["diff", "--no-color"];
-    cmd_args.extend_from_slice(args);
+/// Diff `reference` against the working tree of the repository at `dir`.
+///
+/// Before the first commit, neither HEAD nor the current branch resolves to a
+/// revision, so both are compared as an empty tree instead.
+fn diff_ref_to_working_tree(dir: &Path, reference: &str) -> Result<String, Box<dyn Error>> {
+    if let Some(branch) = unborn_branch(dir)? {
+        if reference == "HEAD" || reference == branch {
+            return run_git_diff(dir, &[&empty_tree_id(dir)?, "--"]);
+        }
+    }
 
-    let output = Command::new("git").args(&cmd_args).output()?;
+    if reference == "HEAD" {
+        // "--" keeps a file named HEAD from making the argument ambiguous
+        return run_git_diff(dir, &["HEAD", "--"]);
+    }
+    run_git_diff(dir, &[reference])
+}
+
+/// Name of the current branch if it has no commits yet.
+fn unborn_branch(dir: &Path) -> Result<Option<String>, Box<dyn Error>> {
+    let head = Command::new("git")
+        .current_dir(dir)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .output()?;
+    if head.status.success() {
+        return Ok(None);
+    }
+
+    // Also fails outside a repository, where there is no branch at all
+    let branch = Command::new("git")
+        .current_dir(dir)
+        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .output()?;
+    if !branch.status.success() {
+        return Ok(None);
+    }
+    Ok(Some(
+        String::from_utf8_lossy(&branch.stdout).trim().to_string(),
+    ))
+}
+
+/// Object ID of the empty tree. Computed by git because it depends on the
+/// repository's hash algorithm (SHA-1 or SHA-256).
+fn empty_tree_id(dir: &Path) -> Result<String, Box<dyn Error>> {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(["hash-object", "-t", "tree", "--stdin"])
+        .stdin(Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "Failed to compute the empty tree ID: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn get_diff_output_with_args(args: &[&str]) -> Result<String, Box<dyn Error>> {
+    run_git_diff(Path::new("."), args)
+}
+
+fn run_git_diff(dir: &Path, args: &[&str]) -> Result<String, Box<dyn Error>> {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(["diff", "--no-color"])
+        .args(args)
+        .output()?;
 
     if !output.status.success() {
         return Err(format!(
@@ -566,5 +625,97 @@ Binary files a/image.png and b/image.png differ
             assert!(head.is_empty());
         }
         // Or no entry at all — both are acceptable
+    }
+
+    // ── diff_ref_to_working_tree ────────────────────────────────────────
+
+    /// Temporary git repository, removed on drop.
+    struct TestRepo(PathBuf);
+
+    impl TestRepo {
+        fn new(name: &str, init_args: &[&str]) -> Self {
+            let dir = std::env::temp_dir().join(format!("giff-{}-{}", name, std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let repo = TestRepo(dir);
+            repo.git(&[&["init", "-q", "-b", "main"], init_args].concat());
+            repo
+        }
+
+        fn git(&self, args: &[&str]) {
+            let output = Command::new("git")
+                .current_dir(&self.0)
+                .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {:?}: {:?}", args, output);
+        }
+
+        fn write(&self, file: &str, content: &str) {
+            std::fs::write(self.0.join(file), content).unwrap();
+        }
+
+        /// Added lines per file, as shown when comparing against `reference`.
+        fn added(&self, reference: &str, file: &str) -> Vec<String> {
+            let output = diff_ref_to_working_tree(&self.0, reference).unwrap();
+            let changes = parse_diff_output(&output).unwrap();
+            let Some((_, head)) = changes.get(file) else {
+                return Vec::new();
+            };
+            head.iter()
+                .filter(|(_, l)| l.starts_with('+'))
+                .map(|(_, l)| l.clone())
+                .collect()
+        }
+    }
+
+    impl Drop for TestRepo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn new_repo_shows_staged_and_unstaged_changes() {
+        let repo = TestRepo::new("unborn", &[]);
+        repo.write("out.txt", "staged\n");
+        repo.git(&["add", "."]);
+        assert_eq!(repo.added("HEAD", "out.txt"), ["+staged"]);
+        assert_eq!(repo.added("main", "out.txt"), ["+staged"]);
+
+        repo.write("out.txt", "staged\nunstaged\n");
+        assert_eq!(repo.added("HEAD", "out.txt"), ["+staged", "+unstaged"]);
+    }
+
+    #[test]
+    fn new_repo_supports_sha256() {
+        let repo = TestRepo::new("sha256", &["--object-format=sha256"]);
+        repo.write("out.txt", "staged\n");
+        repo.git(&["add", "."]);
+        assert_eq!(repo.added("HEAD", "out.txt"), ["+staged"]);
+    }
+
+    #[test]
+    fn new_repo_still_rejects_unknown_refs() {
+        let repo = TestRepo::new("unknown-ref", &[]);
+        assert!(diff_ref_to_working_tree(&repo.0, "nope").is_err());
+    }
+
+    #[test]
+    fn repo_with_commits_shows_staged_and_unstaged_changes() {
+        let repo = TestRepo::new("committed", &[]);
+        repo.write("a.txt", "one\n");
+        // A file named HEAD must not make the revision ambiguous
+        repo.write("HEAD", "x\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-q", "-m", "init"]);
+        assert!(repo.added("HEAD", "a.txt").is_empty());
+
+        repo.write("a.txt", "one\nstaged\n");
+        repo.git(&["add", "."]);
+        repo.write("a.txt", "one\nstaged\nunstaged\n");
+        assert_eq!(repo.added("HEAD", "a.txt"), ["+staged", "+unstaged"]);
     }
 }
