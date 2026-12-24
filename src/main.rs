@@ -5,7 +5,6 @@ mod ui;
 
 use clap::Parser;
 use std::error::Error;
-use std::io::IsTerminal;
 
 #[derive(Parser)]
 #[command(author="bahdotsh", version, about, long_about = None)]
@@ -25,7 +24,7 @@ struct Args {
     #[arg(short, long, help = "Auto-rebase if needed")]
     auto_rebase: bool,
 
-    /// Read a diff from standard input (the default if one is piped in)
+    /// Read a diff from standard input (the default if it is a pipe)
     #[arg(long, conflicts_with_all = ["from", "to", "diff_args", "auto_rebase"])]
     stdin: bool,
 
@@ -34,11 +33,58 @@ struct Args {
     theme: Option<String>,
 }
 
+/// Where the diff to show comes from.
+#[derive(Debug, PartialEq)]
+enum Source<'a> {
+    /// A diff piped in, for example by git running giff as its pager
+    Stdin,
+    /// Custom diff arguments
+    DiffArgs(&'a str),
+    /// Two files or directories, for example from git difftool
+    Paths(&'a str, &'a str),
+    /// Two refs (from..to)
+    Refs(&'a str, &'a str),
+    /// A ref and the working tree (like git diff <ref>)
+    Ref(&'a str),
+    /// Default behavior: uncommitted changes
+    Uncommitted,
+}
+
+impl<'a> Source<'a> {
+    fn new(
+        args: &'a Args,
+        stdin_is_pipe: impl Fn() -> bool,
+        are_paths: impl Fn(&str, &str) -> bool,
+    ) -> Self {
+        let (from, to) = (args.from.as_str(), args.to.as_str());
+        if args.stdin {
+            Source::Stdin
+        } else if let Some(diff_args) = &args.diff_args {
+            Source::DiffArgs(diff_args)
+        } else if !from.is_empty() && !to.is_empty() {
+            if are_paths(from, to) {
+                Source::Paths(from, to)
+            } else {
+                Source::Refs(from, to)
+            }
+        } else if !from.is_empty() {
+            Source::Ref(from)
+        } else if !args.auto_rebase && stdin_is_pipe() {
+            Source::Stdin
+        } else {
+            Source::Uncommitted
+        }
+    }
+
+    /// Rebase mode edits files in the working tree. A diff from elsewhere need
+    /// not have anything to do with them.
+    fn can_rebase(&self) -> bool {
+        !matches!(self, Source::Stdin | Source::Paths(..))
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
-
-    let has_source = !args.from.is_empty() || args.diff_args.is_some() || args.auto_rebase;
-    let read_stdin = args.stdin || (!has_source && !std::io::stdin().is_terminal());
 
     // Check if rebase is needed before proceeding
     if args.auto_rebase {
@@ -57,33 +103,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    let compare_paths = args.diff_args.is_none()
-        && !args.from.is_empty()
-        && !args.to.is_empty()
-        && diff::are_paths(&args.from, &args.to);
-
-    // Get diff data based on arguments
-    let (file_changes, left_label, right_label) = if read_stdin {
-        // Use the diff piped in, for example by git running giff as its pager
-        match pager::read_changes()? {
+    let source = Source::new(&args, pager::stdin_is_pipe, diff::are_paths);
+    let (file_changes, left_label, right_label) = match source {
+        Source::Stdin => match pager::read_changes()? {
             Some(changes) => (changes, "Base".to_string(), "Target".to_string()),
             None => return Ok(()),
-        }
-    } else if let Some(diff_args) = &args.diff_args {
-        // Use custom diff arguments
-        diff::get_changes_with_args(diff_args)?
-    } else if compare_paths {
-        // Compare two files or directories, for example for git difftool
-        diff::get_changes_between_paths(&args.from, &args.to)?
-    } else if !args.from.is_empty() && !args.to.is_empty() {
-        // Compare two refs (from..to)
-        diff::get_changes_between(&args.from, &args.to)?
-    } else if !args.from.is_empty() {
-        // Compare ref to working tree (like git diff <ref>)
-        diff::get_changes_to_ref(&args.from)?
-    } else {
-        // Default behavior: show uncommitted changes
-        diff::get_uncommitted_changes()?
+        },
+        Source::DiffArgs(diff_args) => diff::get_changes_with_args(diff_args)?,
+        Source::Paths(from, to) => diff::get_changes_between_paths(from, to)?,
+        Source::Refs(from, to) => diff::get_changes_between(from, to)?,
+        Source::Ref(from) => diff::get_changes_to_ref(from)?,
+        Source::Uncommitted => diff::get_uncommitted_changes()?,
     };
 
     if file_changes.is_empty() {
@@ -91,9 +121,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    // Rebase mode edits files in the working tree. A diff from elsewhere need
-    // not have anything to do with them.
-    let can_rebase = !read_stdin && !compare_paths;
+    let can_rebase = source.can_rebase();
 
     // Check if rebase is needed (once, reuse in UI)
     let rebase_notification = if can_rebase {
@@ -123,4 +151,42 @@ fn main() -> Result<(), Box<dyn Error>> {
     )?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_depends_on_arguments_and_stdin() {
+        use Source::*;
+        let refs = Refs("a", "b");
+        let paths = Paths("a", "b");
+        // Arguments, whether stdin is a pipe, whether a and b are paths
+        for (argv, is_pipe, are_paths, expected) in [
+            (&[][..], false, false, Uncommitted),
+            (&[], true, false, Stdin),
+            (&["--stdin"], false, false, Stdin),
+            // Scripts often leave stdin open as a pipe. Anything that names
+            // another source must not read it.
+            (&["a"], true, true, Ref("a")),
+            (&["a", "b"], true, false, refs),
+            (&["a", "b"], true, true, paths),
+            (&["-d", "x"], true, false, DiffArgs("x")),
+            (&["-d", "x", "a", "b"], true, true, DiffArgs("x")),
+            (&["--auto-rebase"], true, false, Uncommitted),
+        ] {
+            let args = Args::parse_from(["giff"].iter().chain(argv));
+            let source = Source::new(&args, || is_pipe, |_, _| are_paths);
+            assert_eq!(source, expected, "{:?}", argv);
+        }
+    }
+
+    #[test]
+    fn rebase_mode_needs_a_diff_of_the_repository() {
+        assert!(Source::Uncommitted.can_rebase());
+        assert!(Source::Ref("a").can_rebase());
+        assert!(!Source::Stdin.can_rebase());
+        assert!(!Source::Paths("a", "b").can_rebase());
+    }
 }

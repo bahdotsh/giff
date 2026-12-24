@@ -66,6 +66,7 @@ giff -d "--stat"            # pass custom git diff args
 giff --auto-rebase          # auto-rebase if behind upstream
 giff old.txt new.txt        # compare two files or directories
 git diff | giff             # show a diff piped in
+giff --stdin < my.patch     # show a diff from a file
 ```
 
 ## Git integration
@@ -79,7 +80,7 @@ git config --global pager.show giff   # optional
 
 `git diff` then opens in giff. Run `git --no-pager diff` to skip it once.
 
-`core.pager = giff` works as well, but applies to every git command. Output that is not a single diff, such as `git log` or a merge conflict, opens in `less` as usual. For `git show`, giff shows the changes without the commit message.
+`core.pager = giff` works as well, but applies to every git command. Output that giff cannot show in full, such as `git log`, `git diff --word-diff` or a merge conflict, opens in `less` as usual. For `git show`, giff shows the changes without the commit message.
 
 ### As difftool
 
