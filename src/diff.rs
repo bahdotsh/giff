@@ -5,11 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
-static DIFF_FILE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^diff --git a/(.+) b/(.+)$").unwrap());
 static HUNK_HEADER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@").unwrap());
-static ANSI_ESCAPE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[.*?m").unwrap());
+static ANSI_ESCAPE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\x1b\[[0-9;:]*[mK]").unwrap());
 
 pub type LineChange = (usize, String);
 pub type FileChanges = HashMap<String, (Vec<LineChange>, Vec<LineChange>)>;
@@ -135,7 +134,8 @@ fn get_diff_output_with_args(args: &[&str]) -> Result<String, Box<dyn Error>> {
 fn run_git_diff(dir: &Path, args: &[&str]) -> Result<String, Box<dyn Error>> {
     let output = Command::new("git")
         .current_dir(dir)
-        .args(["diff", "--no-color"])
+        // Without these the output depends on the user's configuration
+        .args(["diff", "--no-color", "--no-ext-diff"])
         .args(args)
         .output()?;
 
@@ -168,8 +168,38 @@ fn extract_right_label(args: &str) -> String {
 }
 
 fn parse_diff_output(diff_output: &str) -> Result<FileChanges, Box<dyn Error>> {
-    let mut file_changes = HashMap::new();
-    let mut current_file = String::new();
+    Ok(parse_diff(diff_output).files)
+}
+
+struct ParsedDiff {
+    files: FileChanges,
+    /// Whether `files` holds everything the input had to show. False for input
+    /// that is not a single two-sided diff, such as `git log -p` or a merge
+    /// conflict. Text before the first file (a commit message) does not count.
+    #[allow(dead_code)] // Read once giff accepts piped diffs
+    complete: bool,
+}
+
+/// Lines git prints between a file header and its first hunk.
+const FILE_METADATA_PREFIXES: &[&str] = &[
+    "index ",
+    "--- ",
+    "+++ ",
+    "old mode ",
+    "new mode ",
+    "deleted file mode ",
+    "new file mode ",
+    "similarity index ",
+    "dissimilarity index ",
+    "rename from ",
+    "copy from ",
+    "Binary files ",
+];
+
+fn parse_diff(diff_output: &str) -> ParsedDiff {
+    let mut files = FileChanges::new();
+    let mut complete = true;
+    let mut current_file: Option<String> = None;
     let mut base_lines = Vec::new();
     let mut head_lines = Vec::new();
     let mut base_line_number = 1;
@@ -179,21 +209,25 @@ fn parse_diff_output(diff_output: &str) -> Result<FileChanges, Box<dyn Error>> {
     // just like a file header.
     let mut base_remaining = 0usize;
     let mut head_remaining = 0usize;
+    let mut commits = 0usize;
+    let mut in_binary_patch = false;
+    // `git format-patch` ends with "-- " and a line holding the git version
+    let mut in_signature = false;
 
     for line in diff_output.lines() {
-        let trimmed = line.trim_end();
+        // Strip colors first: they can hide the start and the end of a line
+        let line = ANSI_ESCAPE_RE.replace_all(line, "");
+        let line = line.trim_end();
 
         // Skip the "no newline at end of file" marker — it is not
         // content and should not be rendered or counted.
-        if trimmed.starts_with("\\ ") {
+        if line.starts_with("\\ ") {
             continue;
         }
 
-        let trimmed_line = ANSI_ESCAPE_RE.replace_all(trimmed, "");
-
         // Process diff lines
         if base_remaining > 0 || head_remaining > 0 {
-            let content = trimmed_line.to_string();
+            let content = line.to_string();
             if content.starts_with('-') {
                 base_lines.push((base_line_number, content));
                 base_line_number += 1;
@@ -214,29 +248,24 @@ fn parse_diff_output(diff_output: &str) -> Result<FileChanges, Box<dyn Error>> {
         }
 
         // Handle file header
-        if let Some(caps) = DIFF_FILE_RE.captures(trimmed_line.as_ref()) {
-            if !current_file.is_empty() {
-                file_changes.insert(
-                    std::mem::take(&mut current_file),
-                    (
-                        std::mem::take(&mut base_lines),
-                        std::mem::take(&mut head_lines),
-                    ),
+        if let Some(names) = line.strip_prefix("diff --git ") {
+            if let Some(file) = current_file.take() {
+                let lines = (
+                    std::mem::take(&mut base_lines),
+                    std::mem::take(&mut head_lines),
                 );
+                complete &= add_file(&mut files, file, lines);
             }
-
-            // Use second capture group as file path in most cases (the "b/" file)
-            current_file = match caps.get(2) {
-                Some(m) => m.as_str().to_string(),
-                None => continue,
-            };
+            current_file = Some(file_name_from_header(names));
             base_line_number = 1;
             head_line_number = 1;
+            in_binary_patch = false;
+            in_signature = false;
             continue;
         }
 
         // Handle hunk header. Anything else outside a hunk is metadata.
-        if let Some(caps) = HUNK_HEADER_RE.captures(trimmed_line.as_ref()) {
+        if let Some(caps) = HUNK_HEADER_RE.captures(line) {
             // A missing line count means 1
             let number = |i| {
                 caps.get(i)
@@ -247,15 +276,176 @@ fn parse_diff_output(diff_output: &str) -> Result<FileChanges, Box<dyn Error>> {
             base_remaining = number(2);
             head_line_number = number(3);
             head_remaining = number(4);
+            continue;
+        }
+
+        // Combined diffs (merges and conflicts) have more than two sides
+        if line.starts_with("diff --cc ") || line.starts_with("diff --combined ") {
+            complete = false;
+            continue;
+        }
+
+        if current_file.is_none() {
+            if line.starts_with("commit ") {
+                commits += 1;
+                complete &= commits < 2;
+            }
+            continue;
+        }
+
+        // The new name of a renamed file is spelled out without a prefix
+        if let Some(name) = line
+            .strip_prefix("rename to ")
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            current_file = Some(unquote_path(name));
+        } else if line == "GIT binary patch" {
+            in_binary_patch = true;
+        } else if line == "--" {
+            in_signature = true;
+        } else if in_signature {
+            // Only the version line belongs to the signature
+            in_signature = line.is_empty();
+        } else if !in_binary_patch
+            && !line.is_empty()
+            && !FILE_METADATA_PREFIXES.iter().any(|p| line.starts_with(p))
+        {
+            // Something else follows the file, like the next commit of a log
+            complete = false;
         }
     }
 
     // Add last file changes
-    if !current_file.is_empty() {
-        file_changes.insert(current_file, (base_lines, head_lines));
+    if let Some(file) = current_file {
+        complete &= add_file(&mut files, file, (base_lines, head_lines));
     }
 
-    Ok(file_changes)
+    ParsedDiff { files, complete }
+}
+
+/// Add a parsed file. Returns false if this replaced other changes to it.
+fn add_file(
+    files: &mut FileChanges,
+    name: String,
+    (base, head): (Vec<LineChange>, Vec<LineChange>),
+) -> bool {
+    let Some((old_base, old_head)) = files.get_mut(&name) else {
+        files.insert(name, (base, head));
+        return true;
+    };
+
+    // When a file changes its type (say, to a symlink), git shows it as
+    // deleted and then added. Each part fills one side.
+    if old_head.is_empty() && base.is_empty() {
+        *old_head = head;
+        true
+    } else if old_base.is_empty() && head.is_empty() {
+        *old_base = base;
+        true
+    } else {
+        files.insert(name, (base, head));
+        false
+    }
+}
+
+/// Name of the changed file from the rest of a "diff --git" line.
+///
+/// The prefixes depend on the user's configuration: `a/x b/x` by default,
+/// `i/x w/x` with diff.mnemonicPrefix or just `x x` with diff.noprefix. Unless
+/// the file was renamed, both names are equal apart from the prefix. Renames
+/// also have a "rename to" line, so a wrong guess here is corrected later.
+fn file_name_from_header(names: &str) -> String {
+    // Names with special characters are quoted
+    if names.ends_with('"') {
+        let start = if names.starts_with('"') {
+            end_of_quoted(names).map(|end| end + 1)
+        } else {
+            names.find(" \"").map(|i| i + 1)
+        };
+        if let Some(new) = start.and_then(|i| names.get(i..)) {
+            let old = unquote_path(names[..names.len() - new.len()].trim_end());
+            let new = unquote_path(new);
+            return if old == new { new } else { strip_side(&new) };
+        }
+    }
+
+    // Names may contain spaces, so look for the one that separates two
+    // equal names
+    let splits = || names.match_indices(' ').map(|(i, _)| names.split_at(i));
+    for (old, new) in splits() {
+        let new = &new[1..];
+        if old == new {
+            return new.to_string();
+        }
+        if let (Some((_, old)), Some((_, new))) = (old.split_once('/'), new.split_once('/')) {
+            if old == new && !new.is_empty() {
+                return new.to_string();
+            }
+        }
+    }
+
+    // A rename, or prefixes that have several components
+    match names.rfind(" b/") {
+        Some(i) => names[i + 3..].to_string(),
+        None => strip_side(names.rsplit(' ').next().unwrap_or(names)),
+    }
+}
+
+/// Remove the prefix that tells the two sides of a diff apart.
+fn strip_side(name: &str) -> String {
+    name.split_once('/').map_or(name, |(_, n)| n).to_string()
+}
+
+/// Position after the closing quote of the quoted name at the start of `s`.
+fn end_of_quoted(s: &str) -> Option<usize> {
+    let mut escaped = false;
+    for (i, b) in s.bytes().enumerate().skip(1) {
+        match b {
+            _ if escaped => escaped = false,
+            b'\\' => escaped = true,
+            b'"' => return Some(i + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Undo git's C-style quoting of names with special characters. Bytes outside
+/// ASCII are written as octal escapes unless core.quotePath is off.
+fn unquote_path(name: &str) -> String {
+    let Some(inner) = name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) else {
+        return name.to_string();
+    };
+
+    let mut result = Vec::with_capacity(inner.len());
+    let mut bytes = inner.bytes().peekable();
+    while let Some(b) = bytes.next() {
+        if b != b'\\' {
+            result.push(b);
+            continue;
+        }
+        match bytes.next() {
+            Some(first @ b'0'..=b'7') => {
+                let mut value = u32::from(first - b'0');
+                for _ in 0..2 {
+                    if let Some(digit) = bytes.next_if(|b| (b'0'..=b'7').contains(b)) {
+                        value = value * 8 + u32::from(digit - b'0');
+                    }
+                }
+                result.push(value as u8);
+            }
+            Some(b'a') => result.push(0x07),
+            Some(b'b') => result.push(0x08),
+            Some(b't') => result.push(b'\t'),
+            Some(b'n') => result.push(b'\n'),
+            Some(b'v') => result.push(0x0b),
+            Some(b'f') => result.push(0x0c),
+            Some(b'r') => result.push(b'\r'),
+            Some(other) => result.push(other),
+            None => {}
+        }
+    }
+    String::from_utf8_lossy(&result).into_owned()
 }
 
 #[derive(Clone)]
@@ -673,6 +863,132 @@ Binary files a/image.png and b/image.png differ
         // Or no entry at all — both are acceptable
     }
 
+    // ── parse_diff: file names and incomplete input ─────────────────────
+
+    #[test]
+    fn file_names_from_headers() {
+        for (header, name) in [
+            ("a/src/x.rs b/src/x.rs", "src/x.rs"),
+            ("a/sp ace.txt b/sp ace.txt", "sp ace.txt"),
+            ("a/x b/x b/x b/x", "x b/x"),
+            // diff.mnemonicPrefix
+            ("i/src/x.rs w/src/x.rs", "src/x.rs"),
+            // diff.noprefix
+            ("x.rs x.rs", "x.rs"),
+            ("b/x.rs b/x.rs", "b/x.rs"),
+            ("sp ace.txt sp ace.txt", "sp ace.txt"),
+            // Quoted names
+            (r#""a/t\t\303\251.txt" "b/t\t\303\251.txt""#, "t\té.txt"),
+            (r#""d/q\"q.txt" "d/q\"q.txt""#, "d/q\"q.txt"),
+            (r#"a/plain.txt "b/\303\251.txt""#, "é.txt"),
+            // Renames
+            ("a/old.rs b/new.rs", "new.rs"),
+        ] {
+            assert_eq!(file_name_from_header(header), name, "{}", header);
+        }
+    }
+
+    #[test]
+    fn parse_takes_new_name_of_rename_without_prefix() {
+        let diff = "\
+diff --git src/old.rs src/new.rs
+similarity index 100%
+rename from src/old.rs
+rename to src/new.rs
+";
+        let parsed = parse_diff(diff);
+        assert!(parsed.complete);
+        assert!(parsed.files.contains_key("src/new.rs"));
+    }
+
+    #[test]
+    fn parse_colored_diff() {
+        let diff = "\
+\x1b[1mdiff --git a/x b/x\x1b[m
+\x1b[1mindex c1b0730..e25f181 100644\x1b[m
+\x1b[1m--- a/x\x1b[m
+\x1b[1m+++ b/x\x1b[m
+\x1b[36m@@ -1 +1 @@\x1b[m
+\x1b[31m-x\x1b[m
+\x1b[36m\\ No newline at end of file\x1b[m
+\x1b[32m+\x1b[m\x1b[32my\x1b[m\x1b[41m  \x1b[m
+\x1b[36m\\ No newline at end of file\x1b[m
+";
+        let parsed = parse_diff(diff);
+        assert!(parsed.complete);
+        let (base, head) = &parsed.files["x"];
+        assert_eq!(*base, [(1, "-x".to_string())]);
+        assert_eq!(*head, [(1, "+y".to_string())]);
+    }
+
+    #[test]
+    fn parse_joins_both_parts_of_a_type_change() {
+        let diff = "\
+diff --git a/x b/x
+deleted file mode 100644
+index 5626abf..0000000
+--- a/x
++++ /dev/null
+@@ -1 +0,0 @@
+-one
+diff --git a/x b/x
+new file mode 120000
+index 0000000..1de5659
+--- /dev/null
++++ b/x
+@@ -0,0 +1 @@
++target
+";
+        let parsed = parse_diff(diff);
+        assert!(parsed.complete);
+        let (base, head) = &parsed.files["x"];
+        assert_eq!(*base, [(1, "-one".to_string())]);
+        assert_eq!(*head, [(1, "+target".to_string())]);
+    }
+
+    const ONE_FILE: &str = "\
+diff --git a/x b/x
+index 5626abf..f719efd 100644
+--- a/x
++++ b/x
+@@ -1 +1 @@
+-one
++two
+";
+
+    #[test]
+    fn parse_is_complete_for_single_commits() {
+        let show = format!("commit abc\nAuthor: t\n\n    msg\n\n{}", ONE_FILE);
+        assert!(parse_diff(&show).complete);
+        let patch = format!("From abc\nSubject: x\n---\n{}-- \n2.54.0\n\n", ONE_FILE);
+        assert!(parse_diff(&patch).complete);
+        assert!(parse_diff(&format!("{}{}", ONE_FILE, ONE_FILE.replace("/x", "/y"))).complete);
+    }
+
+    #[test]
+    fn parse_is_incomplete_when_something_would_be_lost() {
+        let other = ONE_FILE.replace("/x", "/y");
+        for input in [
+            // git log -p, also with a custom format
+            format!("commit abc\n\n{}\ncommit def\n\n{}", ONE_FILE, other),
+            format!("abc msg\n{}def msg\n{}", ONE_FILE, other),
+            format!("commit abc\n\n    merge\n\ncommit def\n\n{}", ONE_FILE),
+            // The same file twice
+            format!("{}{}", ONE_FILE, ONE_FILE),
+            // A mailbox with several patches
+            format!("{}-- \n2.54.0\n\nFrom def\n{}", ONE_FILE, other),
+            // An unresolved conflict
+            format!(
+                "diff --cc c\nindex 1,2..0\n@@@ -1,1 -1,1 +1,2 @@@\n++x\n{}",
+                ONE_FILE
+            ),
+            // Submodules with diff.submodule=log
+            format!("{}Submodule sub 1..2:\n  > msg\n", ONE_FILE),
+        ] {
+            assert!(!parse_diff(&input).complete, "{}", input);
+        }
+    }
+
     // ── diff_ref_to_working_tree ────────────────────────────────────────
 
     /// Temporary git repository, removed on drop.
@@ -763,5 +1079,24 @@ Binary files a/image.png and b/image.png differ
         repo.git(&["add", "."]);
         repo.write("a.txt", "one\nstaged\nunstaged\n");
         assert_eq!(repo.added("HEAD", "a.txt"), ["+staged", "+unstaged"]);
+    }
+
+    #[test]
+    fn user_config_does_not_hide_changes() {
+        let repo = TestRepo::new("config", &[]);
+        repo.write("é.txt", "one\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-q", "-m", "init"]);
+        repo.write("é.txt", "two\n");
+        assert_eq!(repo.added("HEAD", "é.txt"), ["+two"]);
+
+        for (key, value) in [
+            ("diff.mnemonicPrefix", "true"),
+            ("diff.noprefix", "true"),
+            ("diff.external", "true"),
+        ] {
+            repo.git(&["config", key, value]);
+            assert_eq!(repo.added("HEAD", "é.txt"), ["+two"], "{}", key);
+        }
     }
 }
