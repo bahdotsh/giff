@@ -57,7 +57,7 @@ cd giff && cargo build --release
 ## Usage
 
 ```bash
-giff                        # uncommitted changes vs HEAD
+giff                        # uncommitted changes (staged and unstaged) vs HEAD
 giff main feature-branch    # diff between two refs
 giff main                   # diff ref against working tree
 giff --theme light          # override theme
