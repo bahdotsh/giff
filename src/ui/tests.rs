@@ -1,5 +1,7 @@
 use super::render::{align_lines, aligned_line_count, build_unified_lines, unified_line_count};
+use super::theme::Theme;
 use crate::diff::{apply_operations, ChangeOp, LineChange};
+use ratatui::style::Color;
 
 fn lc(num: usize, s: &str) -> LineChange {
     (num, s.to_string())
@@ -461,7 +463,6 @@ fn syntax_theme_exists() {
 #[test]
 fn highlight_produces_colored_spans() {
     use super::syntax::highlight_line_changes;
-    use super::theme::Theme;
     let theme = Theme::dark();
     let lines = vec![
         lc(1, " fn main() {"),
@@ -547,7 +548,6 @@ fn highlight_produces_colored_spans() {
 #[test]
 fn highlight_gap_lines_are_empty() {
     use super::syntax::highlight_line_changes;
-    use super::theme::Theme;
 
     let theme = Theme::dark();
     let lines = vec![gap(), lc(1, "+added"), gap()];
@@ -558,4 +558,65 @@ fn highlight_gap_lines_are_empty() {
     assert_eq!(result[0].spans[0].content.as_ref(), "");
     assert_eq!(result[2].spans.len(), 1);
     assert_eq!(result[2].spans[0].content.as_ref(), "");
+}
+
+/// Foreground colors of the code on each line, without the gutter spans.
+fn code_colors(lines: &[LineChange], filename: &str) -> Vec<Vec<Option<Color>>> {
+    use super::syntax::highlight_line_changes;
+
+    highlight_line_changes(lines, filename, &Theme::dark())
+        .iter()
+        .map(|l| l.spans.iter().skip(2).map(|s| s.style.fg).collect())
+        .collect()
+}
+
+#[test]
+fn highlight_line_comment_does_not_leak_into_next_line() {
+    for (filename, comment, code) in [
+        ("a.py", "# comment", "return 1"),
+        ("a.sh", "# comment", "echo hi"),
+        ("a.c", "// comment", "int x;"),
+        ("a.js", "// comment", "let a = 1"),
+    ] {
+        for prefix in ["+", "-", " "] {
+            let line = |n, text: &str| lc(n, &format!("{prefix}{text}"));
+            let after_comment = code_colors(&[line(1, comment), line(2, code)], filename);
+            let alone = code_colors(&[line(1, code)], filename);
+            assert_eq!(after_comment[1], alone[0], "{filename} {prefix:?}");
+        }
+    }
+}
+
+#[test]
+fn highlighted_spans_contain_no_newlines() {
+    use super::syntax::highlight_line_changes;
+
+    let lines = vec![
+        lc(1, "+# comment"),
+        lc(2, "+"),
+        lc(3, " x = 1"),
+        lc(4, "-y"),
+    ];
+    for line in highlight_line_changes(&lines, "a.py", &Theme::dark()) {
+        assert!(line.spans.iter().all(|s| !s.content.contains('\n')));
+    }
+}
+
+#[test]
+fn highlight_markdown_list_uses_plain_text_color() {
+    // YAML front matter parses as a Markdown list that runs past the closing
+    // "---", so the list color used to cover the heading too (issue #6).
+    let lines = vec![
+        lc(1, "+title: x"),
+        lc(2, "+tags:"),
+        lc(3, "+  - tokio"),
+        lc(4, "+dependsOn:"),
+        lc(5, "+---"),
+        lc(6, "+# Heading"),
+    ];
+    let colors = code_colors(&lines, "a.md");
+    let plain = colors[0][0];
+    for (line, fgs) in lines.iter().zip(&colors) {
+        assert!(fgs.iter().all(|fg| *fg == plain), "{line:?}: {fgs:?}");
+    }
 }
