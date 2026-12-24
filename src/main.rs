@@ -10,11 +10,11 @@ use std::io::IsTerminal;
 #[derive(Parser)]
 #[command(author="bahdotsh", version, about, long_about = None)]
 struct Args {
-    /// Base reference for diff (commit, branch, etc.)
+    /// Base reference for diff (commit, branch, etc.), or a file or directory
     #[arg(default_value = "")]
     from: String,
 
-    /// Target reference for diff (commit, branch, etc.; defaults to current state)
+    /// Target reference for diff (commit, branch, etc.; defaults to current state), or a file or directory
     #[arg(default_value = "")]
     to: String,
 
@@ -57,6 +57,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
+    let compare_paths = args.diff_args.is_none()
+        && !args.from.is_empty()
+        && !args.to.is_empty()
+        && diff::are_paths(&args.from, &args.to);
+
     // Get diff data based on arguments
     let (file_changes, left_label, right_label) = if read_stdin {
         // Use the diff piped in, for example by git running giff as its pager
@@ -67,6 +72,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else if let Some(diff_args) = &args.diff_args {
         // Use custom diff arguments
         diff::get_changes_with_args(diff_args)?
+    } else if compare_paths {
+        // Compare two files or directories, for example for git difftool
+        diff::get_changes_between_paths(&args.from, &args.to)?
     } else if !args.from.is_empty() && !args.to.is_empty() {
         // Compare two refs (from..to)
         diff::get_changes_between(&args.from, &args.to)?
@@ -85,7 +93,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // Rebase mode edits files in the working tree. A diff from elsewhere need
     // not have anything to do with them.
-    let can_rebase = !read_stdin;
+    let can_rebase = !read_stdin && !compare_paths;
 
     // Check if rebase is needed (once, reuse in UI)
     let rebase_notification = if can_rebase {

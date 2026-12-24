@@ -55,6 +55,111 @@ pub fn get_changes_between(
     ))
 }
 
+/// Whether two arguments name files or directories to compare, like the ones
+/// `git difftool` passes, instead of git references. References win if both
+/// arguments could be either.
+pub fn are_paths(from: &str, to: &str) -> bool {
+    are_paths_in(Path::new("."), from, to)
+}
+
+fn are_paths_in(dir: &Path, from: &str, to: &str) -> bool {
+    // Git uses /dev/null for a missing file on every platform
+    let exists = |path: &str| path == NULL_PATH || dir.join(path).exists();
+    let is_reference = |name: &str| {
+        Command::new("git")
+            .current_dir(dir)
+            .args(["rev-parse", "--verify", "--quiet", name])
+            .output()
+            .is_ok_and(|output| output.status.success())
+    };
+    exists(from) && exists(to) && !(is_reference(from) && is_reference(to))
+}
+
+/// Compare two files or directories, inside a repository or not.
+pub fn get_changes_between_paths(
+    from: &str,
+    to: &str,
+) -> Result<(FileChanges, String, String), Box<dyn Error>> {
+    changes_between_paths_in(Path::new("."), from, to)
+}
+
+fn changes_between_paths_in(
+    dir: &Path,
+    from: &str,
+    to: &str,
+) -> Result<(FileChanges, String, String), Box<dyn Error>> {
+    let output = Command::new("git")
+        .current_dir(dir)
+        // git difftool sets an external diff program that starts the tool.
+        // Without --no-ext-diff, giff would start itself over and over.
+        .args(["diff", "--no-index", "--no-color", "--no-ext-diff"])
+        .args(["--src-prefix=a/", "--dst-prefix=b/", "--", from, to])
+        .output()?;
+
+    // Exit code 1 stands for differences, but also for unreadable files
+    let is_diff = output.status.code() == Some(1) && !output.stdout.is_empty();
+    if !output.status.success() && !is_diff {
+        return Err(format!(
+            "Failed to compare {} and {}: {}",
+            from,
+            to,
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+
+    let parsed = parse_diff(&String::from_utf8_lossy(&output.stdout)).files;
+    let is_dir = |path: &str| dir.join(path).is_dir();
+    let mut files = FileChanges::new();
+    if is_dir(from) && is_dir(to) {
+        for (name, lines) in parsed {
+            // The same file may be deleted from one and added to the other
+            let name = relative_to(&name, to)
+                .or_else(|| relative_to(&name, from))
+                .unwrap_or(name);
+            add_file(&mut files, name, lines);
+        }
+    } else {
+        let name = if to == NULL_PATH { from } else { to };
+        for (_, lines) in parsed {
+            add_file(&mut files, path_label(name), lines);
+        }
+    }
+
+    let (mut left, mut right) = (path_label(from), path_label(to));
+    if left == right {
+        left.push_str(" (old)");
+        right.push_str(" (new)");
+    }
+    Ok((files, left, right))
+}
+
+const NULL_PATH: &str = "/dev/null";
+
+/// Path to show for one side of a comparison. For the temporary copies made by
+/// `git difftool`, that is the part without the temporary directory.
+fn path_label(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let path = path.trim_end_matches('/');
+    let mut parents = path.split('/').rev().skip(1);
+    let is_temporary = parents
+        .next()
+        .is_some_and(|dir| dir.starts_with("git-blob-") || dir.starts_with("git-difftool."));
+    match path.rsplit_once('/') {
+        Some((_, name)) if is_temporary => name.to_string(),
+        _ => path.to_string(),
+    }
+}
+
+/// Name of a file from a diff header relative to the compared directory.
+fn relative_to(name: &str, dir: &str) -> Option<String> {
+    let dir = dir.replace('\\', "/");
+    // Git leaves out the leading slash of absolute paths
+    let dir = dir.trim_matches('/');
+    let rest = name.trim_start_matches('/').strip_prefix(dir)?;
+    Some(rest.strip_prefix('/')?.to_string())
+}
+
 pub fn get_upstream_branch() -> Result<Option<String>, Box<dyn Error>> {
     let output = Command::new("git")
         .args(["rev-parse", "--abbrev-ref", "HEAD@{u}"])
@@ -1113,6 +1218,89 @@ index 5626abf..f719efd 100644
         ] {
             repo.git(&["config", key, value]);
             assert_eq!(repo.added("HEAD", "é.txt"), ["+two"], "{}", key);
+        }
+    }
+
+    // ── comparing paths ─────────────────────────────────────────────────
+
+    #[test]
+    fn references_win_over_paths() {
+        let repo = TestRepo::new("paths-or-refs", &[]);
+        repo.write("a.txt", "one\n");
+        repo.write("main", "a file named like the branch\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-q", "-m", "init"]);
+        assert!(are_paths_in(&repo.0, "a.txt", "main"));
+        assert!(are_paths_in(&repo.0, "/dev/null", "a.txt"));
+        assert!(!are_paths_in(&repo.0, "main", "main"));
+        assert!(!are_paths_in(&repo.0, "main", "HEAD"));
+        assert!(!are_paths_in(&repo.0, "a.txt", "missing.txt"));
+    }
+
+    #[test]
+    fn compares_files_like_difftool_passes_them() {
+        let repo = TestRepo::new("difftool", &[]);
+        std::fs::create_dir(repo.0.join("git-blob-1")).unwrap();
+        repo.write("git-blob-1/x.rs", "one\n");
+        std::fs::create_dir(repo.0.join("src")).unwrap();
+        repo.write("src/x.rs", "two\n");
+        // git difftool sets GIT_EXTERNAL_DIFF, which works like this option
+        repo.git(&["config", "diff.external", "true"]);
+        repo.git(&["config", "diff.noprefix", "true"]);
+
+        let compare = |from: &str, to: &str| changes_between_paths_in(&repo.0, from, to);
+        let old = repo.0.join("git-blob-1/x.rs");
+        let old = old.to_str().unwrap();
+
+        let (files, left, right) = compare(old, "src/x.rs").unwrap();
+        assert_eq!((left.as_str(), right.as_str()), ("x.rs", "src/x.rs"));
+        let (base, head) = &files["src/x.rs"];
+        assert_eq!(*base, [(1, "-one".to_string())]);
+        assert_eq!(*head, [(1, "+two".to_string())]);
+
+        // A deleted and an added file
+        let (files, _, _) = compare(old, "/dev/null").unwrap();
+        assert!(files["x.rs"].1.is_empty());
+        let (files, _, _) = compare("/dev/null", "src/x.rs").unwrap();
+        assert!(files["src/x.rs"].0.is_empty());
+
+        let (files, left, right) = compare(old, old).unwrap();
+        assert!(files.is_empty());
+        assert_eq!(
+            (left.as_str(), right.as_str()),
+            ("x.rs (old)", "x.rs (new)")
+        );
+        assert!(compare(old, "missing.txt").is_err());
+    }
+
+    #[test]
+    fn compares_directories_with_names_relative_to_them() {
+        let repo = TestRepo::new("dir-diff", &[]);
+        for dir in ["git-difftool.1/left/sub", "git-difftool.1/right/sub"] {
+            std::fs::create_dir_all(repo.0.join(dir)).unwrap();
+        }
+        repo.write("git-difftool.1/left/sub/a", "one\n");
+        repo.write("git-difftool.1/right/sub/a", "two\n");
+        repo.write("git-difftool.1/left/gone", "completely different\n");
+        repo.write("git-difftool.1/right/new", "x\n");
+
+        let root = repo.0.to_str().unwrap();
+        for (left, right) in [
+            // With a trailing slash, like git difftool --dir-diff
+            (
+                format!("{}/git-difftool.1/left/", root),
+                format!("{}/git-difftool.1/right/", root),
+            ),
+            (
+                "git-difftool.1/left".to_string(),
+                "git-difftool.1/right".to_string(),
+            ),
+        ] {
+            let (files, left, right) = changes_between_paths_in(&repo.0, &left, &right).unwrap();
+            let mut names: Vec<_> = files.keys().map(String::as_str).collect();
+            names.sort_unstable();
+            assert_eq!(names, ["gone", "new", "sub/a"]);
+            assert_eq!((left.as_str(), right.as_str()), ("left", "right"));
         }
     }
 }
