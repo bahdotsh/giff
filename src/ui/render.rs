@@ -300,8 +300,21 @@ fn render_diff_pane(
 /// Number of leading spans in a highlighted diff line that form the gutter
 /// (line number + change marker). They stay fixed while the code scrolls.
 const GUTTER_SPANS: usize = 2;
+
 /// Display width of the gutter: "{:4} " line number + 2-column marker.
-const GUTTER_WIDTH: u16 = 7;
+/// Line numbers above 9999 make it wider.
+fn gutter_width(line_num: usize) -> usize {
+    line_num.to_string().len().max(4) + 3
+}
+
+/// Display width of `text` as ratatui draws it: measured per grapheme, with
+/// control characters (e.g. tabs) dropped.
+fn rendered_width(text: &str) -> usize {
+    Span::raw(text)
+        .styled_graphemes(Style::default())
+        .map(|g| UnicodeWidthStr::width(g.symbol))
+        .sum()
+}
 
 /// Drop the first `offset` display columns of a line's code, keeping the
 /// gutter in place. A wide character cut in half is replaced by a space.
@@ -316,37 +329,34 @@ pub(super) fn scroll_line_horizontally(line: &mut Line<'static>, offset: usize) 
             line.spans.push(span);
             continue;
         }
-        let width = UnicodeWidthStr::width(span.content.as_ref());
-        if width <= to_skip {
-            to_skip -= width;
-            continue;
-        }
-        let mut skipped = 0;
-        let mut start = span.content.len();
-        for (idx, ch) in span.content.char_indices() {
-            if skipped >= to_skip {
-                start = idx;
-                break;
+        // Measure graphemes the way ratatui does when drawing them, so the
+        // offset always matches what is on screen.
+        let mut rest = String::new();
+        for g in span.styled_graphemes(Style::default()) {
+            if to_skip == 0 {
+                rest.push_str(g.symbol);
+                continue;
             }
-            skipped += UnicodeWidthChar::width(ch).unwrap_or(0);
+            let width = UnicodeWidthStr::width(g.symbol);
+            if width > to_skip {
+                rest.push_str(&" ".repeat(width - to_skip));
+            }
+            to_skip = to_skip.saturating_sub(width);
         }
-        let pad = " ".repeat(skipped - to_skip);
-        line.spans.push(Span::styled(
-            format!("{}{}", pad, &span.content[start..]),
-            span.style,
-        ));
-        to_skip = 0;
+        if !rest.is_empty() {
+            line.spans.push(Span::styled(rest, span.style));
+        }
     }
 }
 
-/// Display width of the longest code line (without the diff prefix) on either side.
-pub(super) fn max_code_width(base_lines: &[LineChange], head_lines: &[LineChange]) -> usize {
+/// Display width of the longest line on either side, including its gutter.
+pub(super) fn max_line_width(base_lines: &[LineChange], head_lines: &[LineChange]) -> usize {
     base_lines
         .iter()
         .chain(head_lines.iter())
-        .map(|(_, l)| {
+        .map(|(num, l)| {
             let code = l.strip_prefix(['-', '+', ' ']).unwrap_or(l);
-            UnicodeWidthStr::width(code)
+            gutter_width(*num) + rendered_width(code)
         })
         .max()
         .unwrap_or(0)
@@ -893,9 +903,8 @@ fn clamp_h_scroll(app: &mut App, diff_pane_width: u16) {
         None => return,
     };
 
-    // Borders (2) + gutter
-    let code_width = diff_pane_width.saturating_sub(2 + GUTTER_WIDTH) as usize;
-    let max_h_scroll = max_code_width(base, head).saturating_sub(code_width);
+    let inner_width = diff_pane_width.saturating_sub(2) as usize; // borders
+    let max_h_scroll = max_line_width(base, head).saturating_sub(inner_width);
     let h_scroll = app.h_scroll_positions.get(file).copied().unwrap_or(0);
     if h_scroll > max_h_scroll {
         app.h_scroll_positions.insert(file.clone(), max_h_scroll);
@@ -1121,6 +1130,22 @@ mod tests {
     }
 
     #[test]
+    fn test_h_scroll_tab_indented_line() {
+        let mut line = diff_line(&["\t\tabcd"]);
+        // Tabs are not drawn, so they take no columns
+        scroll_line_horizontally(&mut line, 3);
+        assert_eq!(line_text(&line), "   1 + d");
+    }
+
+    #[test]
+    fn test_h_scroll_keeps_grapheme_clusters_whole() {
+        // A ZWJ emoji is several chars but only 2 columns wide
+        let mut line = diff_line(&["👩‍🔬abc"]);
+        scroll_line_horizontally(&mut line, 2);
+        assert_eq!(line_text(&line), "   1 + abc");
+    }
+
+    #[test]
     fn test_h_scroll_gap_line_unchanged() {
         let mut line = Line::from(Span::raw(""));
         scroll_line_horizontally(&mut line, 5);
@@ -1128,15 +1153,30 @@ mod tests {
     }
 
     #[test]
-    fn test_max_code_width_ignores_prefix() {
+    fn test_max_line_width_ignores_prefix() {
         let base = vec![(1, "-abc".to_string()), (2, " abcdef".to_string())];
         let head = vec![(1, "+abcd".to_string()), (0, String::new())];
-        assert_eq!(max_code_width(&base, &head), 6);
+        assert_eq!(max_line_width(&base, &head), 7 + 6);
     }
 
     #[test]
-    fn test_max_code_width_empty() {
-        assert_eq!(max_code_width(&[], &[]), 0);
+    fn test_max_line_width_empty() {
+        assert_eq!(max_line_width(&[], &[]), 0);
+    }
+
+    #[test]
+    fn test_max_line_width_matches_rendered_line() {
+        let theme = Theme::dark();
+        for (num, code) in [(1, "+\t\tabc"), (12345, "+abc"), (1, "+👩‍🔬 日本")] {
+            let lines = vec![(num, code.to_string())];
+            let rendered = &highlight_line_changes(&lines, "a.txt", &theme)[0];
+            let drawn: usize = rendered
+                .spans
+                .iter()
+                .map(|s| rendered_width(&s.content))
+                .sum();
+            assert_eq!(max_line_width(&lines, &[]), drawn, "{code:?}");
+        }
     }
 }
 
