@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 static DIFF_FILE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^diff --git a/(.+) b/(.+)$").unwrap());
 static HUNK_HEADER_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^@@ -(\d+),?\d* \+(\d+),?\d* @@").unwrap());
+    LazyLock::new(|| Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@").unwrap());
 static ANSI_ESCAPE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[.*?m").unwrap());
 
 pub type LineChange = (usize, String);
@@ -174,6 +174,11 @@ fn parse_diff_output(diff_output: &str) -> Result<FileChanges, Box<dyn Error>> {
     let mut head_lines = Vec::new();
     let mut base_line_number = 1;
     let mut head_line_number = 1;
+    // Lines the current hunk still has to provide for each side. Only these
+    // counts tell content from metadata: a deleted "-- x" line reads "--- x",
+    // just like a file header.
+    let mut base_remaining = 0usize;
+    let mut head_remaining = 0usize;
 
     for line in diff_output.lines() {
         let trimmed = line.trim_end();
@@ -185,6 +190,28 @@ fn parse_diff_output(diff_output: &str) -> Result<FileChanges, Box<dyn Error>> {
         }
 
         let trimmed_line = ANSI_ESCAPE_RE.replace_all(trimmed, "");
+
+        // Process diff lines
+        if base_remaining > 0 || head_remaining > 0 {
+            let content = trimmed_line.to_string();
+            if content.starts_with('-') {
+                base_lines.push((base_line_number, content));
+                base_line_number += 1;
+                base_remaining = base_remaining.saturating_sub(1);
+            } else if content.starts_with('+') {
+                head_lines.push((head_line_number, content));
+                head_line_number += 1;
+                head_remaining = head_remaining.saturating_sub(1);
+            } else {
+                base_lines.push((base_line_number, content.clone()));
+                head_lines.push((head_line_number, content));
+                base_line_number += 1;
+                head_line_number += 1;
+                base_remaining = base_remaining.saturating_sub(1);
+                head_remaining = head_remaining.saturating_sub(1);
+            }
+            continue;
+        }
 
         // Handle file header
         if let Some(caps) = DIFF_FILE_RE.captures(trimmed_line.as_ref()) {
@@ -208,51 +235,18 @@ fn parse_diff_output(diff_output: &str) -> Result<FileChanges, Box<dyn Error>> {
             continue;
         }
 
-        // Handle hunk header
+        // Handle hunk header. Anything else outside a hunk is metadata.
         if let Some(caps) = HUNK_HEADER_RE.captures(trimmed_line.as_ref()) {
-            base_line_number = caps
-                .get(1)
-                .and_then(|m| m.as_str().parse::<usize>().ok())
-                .unwrap_or(1);
-            head_line_number = caps
-                .get(2)
-                .and_then(|m| m.as_str().parse::<usize>().ok())
-                .unwrap_or(1);
-            continue;
-        }
-
-        // Skip metadata lines
-        if trimmed_line.starts_with("index")
-            || trimmed_line.starts_with("---")
-            || trimmed_line.starts_with("+++")
-            || trimmed_line.starts_with("@@")
-            || trimmed_line.starts_with("new file mode")
-            || trimmed_line.starts_with("new mode")
-            || trimmed_line.starts_with("old mode")
-            || trimmed_line.starts_with("deleted file mode")
-            || trimmed_line.starts_with("rename from")
-            || trimmed_line.starts_with("rename to")
-            || trimmed_line.starts_with("copy from")
-            || trimmed_line.starts_with("copy to")
-            || trimmed_line.starts_with("similarity index")
-            || trimmed_line.starts_with("dissimilarity index")
-            || trimmed_line.starts_with("Binary files")
-        {
-            continue;
-        }
-
-        // Process diff lines
-        if trimmed_line.starts_with('-') {
-            base_lines.push((base_line_number, trimmed_line.to_string()));
-            base_line_number += 1;
-        } else if trimmed_line.starts_with('+') {
-            head_lines.push((head_line_number, trimmed_line.to_string()));
-            head_line_number += 1;
-        } else {
-            base_lines.push((base_line_number, trimmed_line.to_string()));
-            head_lines.push((head_line_number, trimmed_line.to_string()));
-            base_line_number += 1;
-            head_line_number += 1;
+            // A missing line count means 1
+            let number = |i| {
+                caps.get(i)
+                    .and_then(|m| m.as_str().parse::<usize>().ok())
+                    .unwrap_or(1)
+            };
+            base_line_number = number(1);
+            base_remaining = number(2);
+            head_line_number = number(3);
+            head_remaining = number(4);
         }
     }
 
@@ -610,6 +604,58 @@ index abc..def 100644
             "no-newline marker leaked into head lines: {:?}",
             head
         );
+    }
+
+    #[test]
+    fn parse_keeps_content_that_looks_like_metadata() {
+        let diff = "\
+diff --git a/q.sql b/q.sql
+index abc1234..def5678 100644
+--- a/q.sql
++++ b/q.sql
+@@ -1,4 +1,3 @@
+ x
+--- sql comment
+----
++++ counter
+ y
+@@ -10 +9 @@ fn context()
+-old
++new
+diff --git a/b.txt b/b.txt
+index abc1234..def5678 100644
+--- a/b.txt
++++ b/b.txt
+@@ -0,0 +1 @@
++b
+";
+        let line = |n: usize, s: &str| (n, s.to_string());
+        let changes = parse_diff_output(diff).unwrap();
+
+        let (base, head) = &changes["q.sql"];
+        assert_eq!(
+            *base,
+            [
+                line(1, " x"),
+                line(2, "--- sql comment"),
+                line(3, "----"),
+                line(4, " y"),
+                line(10, "-old"),
+            ]
+        );
+        assert_eq!(
+            *head,
+            [
+                line(1, " x"),
+                line(2, "+++ counter"),
+                line(3, " y"),
+                line(9, "+new"),
+            ]
+        );
+
+        let (base, head) = &changes["b.txt"];
+        assert!(base.is_empty());
+        assert_eq!(*head, [line(1, "+b")]);
     }
 
     #[test]
