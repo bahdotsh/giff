@@ -134,12 +134,22 @@ fn changes_between_paths_in(
     Ok((files, left, right))
 }
 
+/// Windows accepts both separators, and git keeps the ones it was given.
+/// Elsewhere, a backslash is an ordinary character in a name.
+fn with_slashes(path: &str) -> String {
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_string()
+    }
+}
+
 const NULL_PATH: &str = "/dev/null";
 
 /// Path to show for one side of a comparison. For the temporary copies made by
 /// `git difftool`, that is the part without the temporary directory.
 fn path_label(path: &str) -> String {
-    let path = path.replace('\\', "/");
+    let path = with_slashes(path);
     let path = path.trim_end_matches('/');
     let mut parents = path.split('/').rev().skip(1);
     let is_temporary = parents
@@ -153,7 +163,7 @@ fn path_label(path: &str) -> String {
 
 /// Name of a file from a diff header relative to the compared directory.
 fn relative_to(name: &str, dir: &str) -> Option<String> {
-    let dir = dir.replace('\\', "/");
+    let (name, dir) = (with_slashes(name), with_slashes(dir));
     // Git leaves out the leading slash of absolute paths
     let dir = dir.trim_matches('/');
     let rest = name.trim_start_matches('/').strip_prefix(dir)?;
