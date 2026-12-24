@@ -1,9 +1,11 @@
 mod config;
 mod diff;
+mod pager;
 mod ui;
 
 use clap::Parser;
 use std::error::Error;
+use std::io::IsTerminal;
 
 #[derive(Parser)]
 #[command(author="bahdotsh", version, about, long_about = None)]
@@ -23,6 +25,10 @@ struct Args {
     #[arg(short, long, help = "Auto-rebase if needed")]
     auto_rebase: bool,
 
+    /// Read a diff from standard input (the default if one is piped in)
+    #[arg(long, conflicts_with_all = ["from", "to", "diff_args", "auto_rebase"])]
+    stdin: bool,
+
     /// Color theme ("dark", "light", or a custom theme name)
     #[arg(short, long)]
     theme: Option<String>,
@@ -30,6 +36,9 @@ struct Args {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
+
+    let has_source = !args.from.is_empty() || args.diff_args.is_some() || args.auto_rebase;
+    let read_stdin = args.stdin || (!has_source && !std::io::stdin().is_terminal());
 
     // Check if rebase is needed before proceeding
     if args.auto_rebase {
@@ -49,7 +58,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     // Get diff data based on arguments
-    let (file_changes, left_label, right_label) = if let Some(diff_args) = &args.diff_args {
+    let (file_changes, left_label, right_label) = if read_stdin {
+        // Use the diff piped in, for example by git running giff as its pager
+        match pager::read_changes()? {
+            Some(changes) => (changes, "Base".to_string(), "Target".to_string()),
+            None => return Ok(()),
+        }
+    } else if let Some(diff_args) = &args.diff_args {
         // Use custom diff arguments
         diff::get_changes_with_args(diff_args)?
     } else if !args.from.is_empty() && !args.to.is_empty() {
@@ -68,8 +83,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
+    // Rebase mode edits files in the working tree. A diff from elsewhere need
+    // not have anything to do with them.
+    let can_rebase = !read_stdin;
+
     // Check if rebase is needed (once, reuse in UI)
-    let rebase_notification = diff::check_rebase_needed()?;
+    let rebase_notification = if can_rebase {
+        diff::check_rebase_needed()?
+    } else {
+        None
+    };
 
     // Load config and resolve theme
     let cfg = config::load_config();
@@ -87,6 +110,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         &left_label,
         &right_label,
         theme,
+        can_rebase,
         rebase_notification,
     )?;
 

@@ -38,6 +38,7 @@ pub fn run_app(
     left_label: &str,
     right_label: &str,
     theme: theme::Theme,
+    can_rebase: bool,
     rebase_notification: Option<String>,
 ) -> Result<(), Box<dyn Error>> {
     // Install a panic hook that restores the terminal before printing the
@@ -87,6 +88,7 @@ pub fn run_app(
         focused_pane: Pane::FileList,
         view_mode: ViewMode::SideBySide,
         app_mode: AppMode::Diff,
+        can_rebase,
         rebase_changes: HashMap::new(),
         current_change_idx: 0,
         show_rebase_modal: rebase_notification.is_some(),

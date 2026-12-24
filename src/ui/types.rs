@@ -39,6 +39,8 @@ pub struct App<'a> {
     pub focused_pane: Pane,
     pub view_mode: ViewMode,
     pub app_mode: AppMode,
+    /// Whether the diff belongs to the working tree that rebase mode edits
+    pub can_rebase: bool,
     pub rebase_changes: HashMap<String, Vec<Change>>,
     pub current_change_idx: usize,
     pub rebase_notification: Option<String>,

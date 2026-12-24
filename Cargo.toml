@@ -25,6 +25,9 @@ two-face = { version = "0.5.1", default-features = false, features = ["syntect-d
 toml = "1.0.6"
 unicode-width = "0.2"
 
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.3.18"
+
 [profile.release]
 codegen-units = 1
 lto = true

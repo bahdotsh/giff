@@ -167,6 +167,14 @@ fn extract_right_label(args: &str) -> String {
         .unwrap_or_else(|| "Target".to_string())
 }
 
+/// Parse a diff that giff did not create itself. Returns `None` if the input is
+/// not a diff, or if showing only what was parsed would leave something out.
+pub fn parse_piped_diff(input: &str) -> Option<FileChanges> {
+    let parsed = parse_diff(input);
+    let is_shown = parsed.complete && !parsed.files.is_empty();
+    (is_shown || input.trim().is_empty()).then_some(parsed.files)
+}
+
 fn parse_diff_output(diff_output: &str) -> Result<FileChanges, Box<dyn Error>> {
     Ok(parse_diff(diff_output).files)
 }
@@ -176,7 +184,6 @@ struct ParsedDiff {
     /// Whether `files` holds everything the input had to show. False for input
     /// that is not a single two-sided diff, such as `git log -p` or a merge
     /// conflict. Text before the first file (a commit message) does not count.
-    #[allow(dead_code)] // Read once giff accepts piped diffs
     complete: bool,
 }
 
@@ -987,6 +994,15 @@ index 5626abf..f719efd 100644
         ] {
             assert!(!parse_diff(&input).complete, "{}", input);
         }
+    }
+
+    #[test]
+    fn piped_input_is_only_accepted_if_it_can_be_shown() {
+        assert_eq!(parse_piped_diff(ONE_FILE).unwrap().len(), 1);
+        // An empty diff means no changes
+        assert!(parse_piped_diff("").unwrap().is_empty());
+        assert!(parse_piped_diff("* main\n  feature\n").is_none());
+        assert!(parse_piped_diff(&format!("{}{}", ONE_FILE, ONE_FILE)).is_none());
     }
 
     // ── diff_ref_to_working_tree ────────────────────────────────────────

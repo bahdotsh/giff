@@ -187,8 +187,15 @@ where
                         }
                         KeyCode::Char('r') => {
                             if let AppMode::Diff = app.app_mode {
-                                app.app_mode = AppMode::Rebase;
-                                prepare_rebase_changes(&mut app);
+                                if app.can_rebase {
+                                    app.app_mode = AppMode::Rebase;
+                                    prepare_rebase_changes(&mut app);
+                                } else {
+                                    app.status_message = Some(
+                                        "Rebase mode only works on diffs giff takes from the repository."
+                                            .to_string(),
+                                    );
+                                }
                             }
                         }
                         KeyCode::Char('a') => {
@@ -552,6 +559,7 @@ mod tests {
             focused_pane: Pane::FileList,
             view_mode: ViewMode::SideBySide,
             app_mode: AppMode::Rebase,
+            can_rebase: true,
             rebase_changes,
             current_change_idx: 0,
             rebase_notification: None,
